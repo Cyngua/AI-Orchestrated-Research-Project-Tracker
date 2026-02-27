@@ -193,8 +193,8 @@ def main():
     )
     parser.add_argument(
         "--db",
-        default="tracker.db",
-        help="Path to SQLite database (default: tracker.db)"
+        default="arcc.db",
+        help="Path to SQLite database (default: arcc.db)"
     )
     parser.add_argument(
         "--stage",

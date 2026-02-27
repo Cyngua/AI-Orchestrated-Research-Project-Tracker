@@ -1,50 +1,33 @@
 """
-Grants.gov etl
+Grants.gov ETL
+- Queries search2 API, optionally fetches opportunity details
+- Normalizes into grants_opportunity format
+- Can export JSON or load to arcc.db
 
-Examples:
-# 1) Basic vascular keywords, Health category, HHS, posted/forecasted
-python grantsgov.py \
-  --keyword "vascular OR aneurysm OR carotid OR peripheral arterial disease" \
-  --statuses "posted|forecasted" \
-  --rows 50 \
-  --pages 2 \
-  -o ../data/sample_data/grantsgov_health_vascular.json
-
-# 2) Bias to NIH cardiovascular ALN (CFDA 93.837)
-python grantsgov.py \
-  --keyword "abdominal aortic aneurysm OR peripheral arterial disease" \
-  --aln 93.837 \
-  --rows 10 \
-  -o ../data/sample_data/grantsgov_aaa_pad_nih.json
-
-# 3) Fetch detailed information for each opportunity
-python grantsgov.py \
-  --keyword "vascular OR aneurysm OR carotid OR peripheral arterial disease" \
-  --statuses "posted|forecasted" \
-  --rows 50 \
-  --pages 2 \
-  --details \
-  -o ../data/sample_data/grantsgov_health_vascular_details.json
-
-# 4) Load into database
-python etl/grantsgov.py \
-    --keyword "health OR medicine OR medical OR clinical OR research OR biomedical OR healthcare OR treatment OR therapy OR diagnosis OR prevention OR disease OR patient OR clinical trial OR study" \
-    --statuses "posted|forecasted|closed|archived" \
-    --rows 50 \
-    --pages 10 \
-    --details \
-    --load-db
+Example:
+    python grantsgov.py --keyword "vascular OR aneurysm" --rows 50 --pages 2 -o grants.json
+    python grantsgov.py --keyword "health research" --details --load-db
 """
 
-import argparse, json, datetime as dt, sqlite3
+import argparse
+import json
+import os
+import datetime as dt
 from typing import Any, Dict, List, Optional
+
 import requests
 from tqdm import tqdm
 from pathlib import Path
 
 SEARCH_URL = "https://api.grants.gov/v1/api/search2"
+DETAIL_URL = "https://api.grants.gov/v1/api/fetchOpportunity"
 
-def parse_date_us(s: Optional[str]) -> Optional[str]:
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
+def _parse_date_us(s: Optional[str]) -> Optional[str]:
     """Convert 'MM/DD/YYYY' -> 'YYYY-MM-DD' (or return None)."""
     if not s:
         return None
@@ -54,8 +37,9 @@ def parse_date_us(s: Optional[str]) -> Optional[str]:
     except Exception:
         return None
 
-def normalize_hit(h: Dict[str, Any]) -> Dict[str, Any]:
-    """Pick fields useful for scoring & display."""
+
+def _normalize_hit(h: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize search hit (basic fields)."""
     return {
         "grantsgov_id": h.get("id"),
         "opportunity_number": h.get("number"),
@@ -64,36 +48,18 @@ def normalize_hit(h: Dict[str, Any]) -> Dict[str, Any]:
         "agency_name": h.get("agencyName"),
         "opp_status": h.get("oppStatus"),
         "doc_type": h.get("docType"),
-        "open_date": parse_date_us(h.get("openDate")),
-        "close_date": parse_date_us(h.get("closeDate")),
-        "aln_list": h.get("alnist", []),   # Assistance Listings (CFDA)
+        "open_date": _parse_date_us(h.get("openDate")),
+        "close_date": _parse_date_us(h.get("closeDate")),
+        "aln_list": h.get("alnist", []),
         "opportunity_category": h.get("opportunityCategory"),
-        "post_date": parse_date_us(h.get("postDate")),
-        "archive_date": parse_date_us(h.get("archiveDate")),
+        "post_date": _parse_date_us(h.get("postDate")),
+        "archive_date": _parse_date_us(h.get("archiveDate")),
     }
 
-def fetch_opportunity_details(opportunity_id: str) -> Dict[str, Any]:
-    """Fetch detailed information for a specific opportunity."""
-    detail_url = "https://api.grants.gov/v1/api/fetchOpportunity"
-    payload = {"opportunityId": opportunity_id}
-    
-    try:
-        response = requests.post(detail_url, json=payload, timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        
-        if data.get("errorcode") != 0:
-            return {}
-            
-        return data.get("data", {})
-    except Exception as e:
-        print(f"Error fetching details for opportunity {opportunity_id}: {e}")
-        return {}
 
-def normalize_detailed_hit(details: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract useful fields from detailed opportunity data."""
+def _normalize_detailed_hit(details: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize detailed opportunity (from fetchOpportunity API)."""
     synopsis = details.get("synopsis", {})
-    
     return {
         "grantsgov_id": details.get("id"),
         "opportunity_number": details.get("opportunityNumber"),
@@ -102,12 +68,10 @@ def normalize_detailed_hit(details: Dict[str, Any]) -> Dict[str, Any]:
         "agency_name": synopsis.get("agencyDetails", {}).get("agencyName"),
         "opp_status": details.get("ost", "").lower(),
         "doc_type": details.get("docType"),
-        "open_date": parse_date_us(synopsis.get("postingDate")),
-        "close_date": parse_date_us(synopsis.get("responseDate")),
-        "post_date": parse_date_us(synopsis.get("postingDate")),
-        "archive_date": parse_date_us(synopsis.get("archiveDate")),
-        
-        # Detailed fields
+        "open_date": _parse_date_us(synopsis.get("postingDate")),
+        "close_date": _parse_date_us(synopsis.get("responseDate")),
+        "post_date": _parse_date_us(synopsis.get("postingDate")),
+        "archive_date": _parse_date_us(synopsis.get("archiveDate")),
         "description": synopsis.get("synopsisDesc", ""),
         "award_ceiling": synopsis.get("awardCeiling"),
         "award_floor": synopsis.get("awardFloor"),
@@ -117,82 +81,107 @@ def normalize_detailed_hit(details: Dict[str, Any]) -> Dict[str, Any]:
         "agency_contact_phone": synopsis.get("agencyContactPhone", ""),
         "agency_contact_email": synopsis.get("agencyContactEmail", ""),
         "funding_desc_link": synopsis.get("fundingDescLinkUrl", ""),
-        
-        # Categories and types
         "opportunity_category": details.get("opportunityCategory", {}).get("description", ""),
-        "funding_instruments": [item.get("description", "") for item in synopsis.get("fundingInstruments", [])],
-        "funding_activity_categories": [item.get("description", "") for item in synopsis.get("fundingActivityCategories", [])],
-        "applicant_types": [item.get("description", "") for item in synopsis.get("applicantTypes", [])],
-        
-        # CFDA numbers
-        "cfda_numbers": [item.get("cfdaNumber", "") for item in details.get("cfdas", [])],
-        "cfda_program_titles": [item.get("programTitle", "") for item in details.get("cfdas", [])],
-        
-        # Additional metadata
         "revision": details.get("revision"),
         "listed": details.get("listed"),
         "publisher_uid": details.get("publisherUid"),
         "modified_comments": details.get("modifiedComments", ""),
     }
 
-def search_once(payload: Dict[str, Any]) -> Dict[str, Any]:
+
+def _fetch_opportunity_details(opportunity_id: str) -> Dict[str, Any]:
+    """Fetch detailed info for a single opportunity."""
+    try:
+        response = requests.post(DETAIL_URL, json={"opportunityId": opportunity_id}, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("errorcode") != 0:
+            return {}
+        return data.get("data", {})
+    except Exception as e:
+        print(f" Error fetching details for {opportunity_id}: {e}")
+        return {}
+
+
+def _search_once(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one search request."""
     r = requests.post(SEARCH_URL, json=payload, timeout=30)
     r.raise_for_status()
     data = r.json().get("data", {})
     return {
         "hitCount": data.get("hitCount", 0),
-        "searchParams": data.get("searchParams", {}),
-        "hits": data.get("oppHits", []) or []
+        "hits": data.get("oppHits", []) or [],
     }
 
-def run_search(keyword: str,
-               rows: int,
-               pages: int,
-               start: int,
-               statuses: str,
-               aln: Optional[str],
-               fetch_details: bool = False) -> Dict[str, Any]:
+
+# -----------------------------------------------------------------------------
+# fetch
+# -----------------------------------------------------------------------------
+
+def fetch(
+    keyword: str,
+    rows: int = 50,
+    start_record: int = 0,
+    statuses: str = "posted|forecasted",
+    aln: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch one page of search results (raw hits)."""
+    payload = {
+        "rows": rows,
+        "startRecordNum": start_record,
+        "keyword": keyword,
+        "oppStatuses": statuses,
+    }
+    if aln:
+        payload["aln"] = aln
+    return _search_once(payload)
+
+
+# -----------------------------------------------------------------------------
+# normalize
+# -----------------------------------------------------------------------------
+
+def normalize(hit: Dict[str, Any], fetch_details: bool = False) -> Dict[str, Any]:
+    """Normalize a raw hit; if fetch_details, fetch and normalize full opportunity."""
+    if fetch_details:
+        opp_id = hit.get("id")
+        if opp_id:
+            details = _fetch_opportunity_details(opp_id)
+            if details:
+                return _normalize_detailed_hit(details)
+    return _normalize_hit(hit)
+
+
+# -----------------------------------------------------------------------------
+# run_search
+# -----------------------------------------------------------------------------
+
+def run_search(
+    keyword: str,
+    rows: int = 50,
+    pages: int = 1,
+    start: int = 0,
+    statuses: str = "posted|forecasted",
+    aln: Optional[str] = None,
+    fetch_details: bool = False,
+) -> Dict[str, Any]:
+    """Run full search (all pages), optionally fetch details per opportunity."""
     results: List[Dict[str, Any]] = []
     total_seen = 0
     start_record = start
 
-    for p in tqdm(range(pages)):
-        # Build payload with only keyword and status filters
-        payload = {
-            "rows": rows,
-            "startRecordNum": start_record,
-            "keyword": keyword,
-            "oppStatuses": statuses
-        }
-        
-        # Only add ALN if specified
-        if aln:
-            payload["aln"] = aln
-
-        page = search_once(payload)
+    for p in tqdm(range(pages), desc="Grants.gov"):
+        page = fetch(keyword=keyword, rows=rows, start_record=start_record, statuses=statuses, aln=aln)
         hits = page["hits"]
         if not hits:
             break
 
-        for h in tqdm(hits):
-            if fetch_details:
-                # Fetch detailed information for each opportunity
-                opp_id = h.get("id")
-                if opp_id:
-                    details = fetch_opportunity_details(opp_id)
-                    if details:
-                        results.append(normalize_detailed_hit(details))
-                    else:
-                        # Fallback to basic info if details fetch fails
-                        results.append(normalize_hit(h))
-                else:
-                    results.append(normalize_hit(h))
-            else:
-                results.append(normalize_hit(h))
+        it = tqdm(hits, desc="Opportunities", leave=False) if fetch_details else hits
+        for h in it:
+            results.append(normalize(h, fetch_details=fetch_details))
+
         total_seen += len(hits)
         start_record += rows
-
-        # stop if we've pulled everything reported by the API
         if total_seen >= page.get("hitCount", total_seen):
             break
 
@@ -203,102 +192,96 @@ def run_search(keyword: str,
             "aln": aln,
             "rows": rows,
             "pages": pages,
-            "start": start
+            "start": start,
         },
         "generated_at": dt.datetime.utcnow().isoformat() + "Z",
         "count": len(results),
-        "results": results
+        "results": results,
     }
 
-def load_to_database(results: List[Dict[str, Any]], query_info: Dict[str, Any], db_path: str = "grants_opportunity.db"):
-    """Load search results directly into the database."""
-    
+
+# -----------------------------------------------------------------------------
+# load_data
+# -----------------------------------------------------------------------------
+
+def load_data(results: List[Dict[str, Any]], query_info: Dict[str, Any], db_path: str = "arcc.db") -> bool:
+    """Load search results into arcc.db (grants_opportunity, grants_search_queries)."""
     if not Path(db_path).exists():
         print(f" Database not found: {db_path}")
-        print("Run 'python etl/init_grants_opportunity_db.py' first to create the database")
+        print(" Run 'python etl/init_db.py' first")
         return False
-    
+
+    import sqlite3
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON")
-    
     try:
-        cursor = conn.cursor()
-        
-        # Insert search query record
-        cursor.execute("""
-            INSERT INTO grants_search_queries 
-            (keyword, statuses, agencies, category, aln, rows_per_page, pages_requested, 
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO grants_search_queries
+            (keyword, statuses, agencies, category, aln, rows_per_page, pages_requested,
              start_record, total_results, output_file)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            query_info.get('keyword', ''),
-            query_info.get('statuses', ''),
-            query_info.get('agencies', ''),
-            query_info.get('category', ''),
-            query_info.get('aln'),
-            query_info.get('rows', 0),
-            query_info.get('pages', 0),
-            query_info.get('start', 0),
+            query_info.get("keyword", ""),
+            query_info.get("statuses", ""),
+            query_info.get("agencies", ""),
+            query_info.get("category", ""),
+            query_info.get("aln"),
+            query_info.get("rows", 0),
+            query_info.get("pages", 0),
+            query_info.get("start", 0),
             len(results),
-            None  # No output file when loading to database
+            None,
         ))
-        
-        # Filter out opportunities without grantsgov_id
-        valid_results = [opp for opp in results if opp.get('grantsgov_id') is not None]
-        filtered_count = len(results) - len(valid_results)
-        
-        if filtered_count > 0:
-            print(f" Filtered out {filtered_count} opportunities without grantsgov_id")
-        
-        if not valid_results:
-            print(" No valid opportunities to load (all had null grantsgov_id)")
+
+        valid = [o for o in results if o.get("grantsgov_id")]
+        if len(valid) < len(results):
+            print(f" Filtered out {len(results) - len(valid)} opportunities without grantsgov_id")
+        if not valid:
+            print(" No valid opportunities to load")
             return True
-        
-        # Process each opportunity
-        print(f" Loading {len(valid_results)} opportunities into database...")
-        
-        for opp in valid_results:
-            cursor.execute("""
-                INSERT OR REPLACE INTO grants_opportunity 
+
+        for opp in valid:
+            cur.execute("""
+                INSERT OR REPLACE INTO grants_opportunity
                 (grantsgov_id, opportunity_number, title, agency_code, agency_name,
                  opp_status, doc_type, open_date, close_date, post_date, archive_date,
                  opportunity_category, description, award_ceiling, award_floor, cost_sharing,
-                 applicant_eligibility, agency_contact_name, agency_contact_phone, 
+                 applicant_eligibility, agency_contact_name, agency_contact_phone,
                  agency_contact_email, funding_desc_link, revision, listed, publisher_uid,
                  modified_comments)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                opp.get('grantsgov_id'),
-                opp.get('opportunity_number'),
-                opp.get('title'),
-                opp.get('agency_code'),
-                opp.get('agency_name'),
-                opp.get('opp_status'),
-                opp.get('doc_type'),
-                opp.get('open_date'),
-                opp.get('close_date'),
-                opp.get('post_date'),
-                opp.get('archive_date'),
-                opp.get('opportunity_category'),
-                opp.get('description'),
-                opp.get('award_ceiling'),
-                opp.get('award_floor'),
-                opp.get('cost_sharing'),
-                opp.get('applicant_eligibility'),
-                opp.get('agency_contact_name'),
-                opp.get('agency_contact_phone'),
-                opp.get('agency_contact_email'),
-                opp.get('funding_desc_link'),
-                opp.get('revision'),
-                opp.get('listed'),
-                opp.get('publisher_uid'),
-                opp.get('modified_comments')
+                opp.get("grantsgov_id"),
+                opp.get("opportunity_number"),
+                opp.get("title"),
+                opp.get("agency_code"),
+                opp.get("agency_name"),
+                opp.get("opp_status"),
+                opp.get("doc_type"),
+                opp.get("open_date"),
+                opp.get("close_date"),
+                opp.get("post_date"),
+                opp.get("archive_date"),
+                opp.get("opportunity_category"),
+                opp.get("description"),
+                opp.get("award_ceiling"),
+                opp.get("award_floor"),
+                1 if opp.get("cost_sharing") else 0,
+                opp.get("applicant_eligibility"),
+                opp.get("agency_contact_name"),
+                opp.get("agency_contact_phone"),
+                opp.get("agency_contact_email"),
+                opp.get("funding_desc_link"),
+                opp.get("revision"),
+                opp.get("listed"),
+                opp.get("publisher_uid"),
+                opp.get("modified_comments"),
             ))
-        
+
         conn.commit()
-        print(f" Successfully loaded {len(valid_results)} opportunities into database")
+        print(f" Loaded {len(valid)} opportunities into {db_path}")
         return True
-        
     except Exception as e:
         print(f" Error loading data: {e}")
         conn.rollback()
@@ -306,28 +289,32 @@ def load_to_database(results: List[Dict[str, Any]], query_info: Dict[str, Any], 
     finally:
         conn.close()
 
+
+# -----------------------------------------------------------------------------
+# parse_args, main
+# -----------------------------------------------------------------------------
+
 def parse_args():
-    ap = argparse.ArgumentParser(description="Fetch Grants.gov opportunities via search2 and save JSON.")
-    ap.add_argument("--keyword", required=True, help='e.g. "vascular OR aneurysm OR carotid"')
-    ap.add_argument("--statuses", default="posted|forecasted", help='e.g. "posted|forecasted|closed"')
-    ap.add_argument("--aln", default=None, help="Assistance Listing (CFDA), e.g., 93.837")
-    ap.add_argument("--rows", type=int, default=50, help="Rows per page (API supports ~50).")
-    ap.add_argument("--pages", type=int, default=1, help="How many pages to fetch.")
-    ap.add_argument("--start", type=int, default=0, help="Start record number (pagination offset).")
-    ap.add_argument("--details", action="store_true", help="Fetch detailed information for each opportunity (slower)")
-    ap.add_argument("--load-db", action="store_true", help="Load results directly into database instead of saving JSON")
-    ap.add_argument("--db", default="grants_opportunity.db", help="Database file path (used with --load-db)")
-    ap.add_argument("-o", "--out", help="Output JSON filepath (required if not using --load-db)")
+    ap = argparse.ArgumentParser(description="Fetch Grants.gov opportunities.")
+    ap.add_argument("--keyword", required=True, help="Search keyword")
+    ap.add_argument("--statuses", default="posted|forecasted", help="Status filter")
+    ap.add_argument("--aln", default=None, help="ALN/CFDA filter")
+    ap.add_argument("--rows", type=int, default=50)
+    ap.add_argument("--pages", type=int, default=1)
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--details", action="store_true", help="Fetch full opportunity details")
+    ap.add_argument("--load-db", action="store_true", help="Load into arcc.db")
+    ap.add_argument("--db", default="arcc.db")
+    ap.add_argument("-o", "--out", help="Output JSON path")
     return ap.parse_args()
+
 
 def main():
     args = parse_args()
-    
-    # Validate arguments
     if not args.load_db and not args.out:
-        print(" Error: Either --load-db or --out must be specified")
+        print(" Error: Either --load-db or -o/--out required")
         return
-    
+
     payload = run_search(
         keyword=args.keyword,
         rows=args.rows,
@@ -335,25 +322,19 @@ def main():
         start=args.start,
         statuses=args.statuses,
         aln=args.aln,
-        fetch_details=args.details
+        fetch_details=args.details,
     )
-    
+
     if args.load_db:
-        # Load directly into database
-        success = load_to_database(payload['results'], payload['query'], args.db)
+        success = load_data(payload["results"], payload["query"], args.db)
         if success:
-            print(f" Successfully loaded {payload['count']} opportunities into database")
-        else:
-            print(" Failed to load data into database")
-    else:
-        # Save to JSON file
-        os_path = args.out
-        # ensure parent dirs exist
-        import os
-        os.makedirs(os.path.dirname(os_path) or ".", exist_ok=True)
-        with open(os_path, "w", encoding="utf-8") as f:
+            print(f" Loaded {payload['count']} opportunities")
+    if args.out:
+        os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        print(f" Saved {payload['count']} opportunities to {args.out}")
+        print(f" Saved to {args.out}")
+
 
 if __name__ == "__main__":
     main()

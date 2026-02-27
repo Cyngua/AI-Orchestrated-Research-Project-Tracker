@@ -11,7 +11,7 @@ from db_helper import connect_db, process_authors_from_publication
 def process_existing_publications():
     """Process all existing publications to extract authors."""
     
-    db_path = "tracker.db"
+    db_path = "arcc.db"
     cxn = connect_db(db_path)
     cur = cxn.cursor()
     

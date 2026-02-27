@@ -10,35 +10,28 @@ Originally Proposed Version:
 * tags(project_id, tag)
 * Indexes: projects(title), pubs(pmid), grants(deadline), tags(tag)
 
-Refined Version (Sep 25):
-![alt text](../figures/schema.png)
+Newest Version (Feb 25):
+[unified_schema.sql](../unified_schema.sql)
 
 ## Project Tracker Main Database Setup (SQLite)
 
-This project uses SQLite for a lightweight prototype database.
+This project uses SQLite for a unified database (`arcc.db`).
+
 **Create the DB:**
 ```bash
-sqlite3 tracker.db < etl/schema.sql
+sqlite3 arcc.db < etl/unified_schema.sql
 # or
 cd etl
 python init_db.py
 
-# inspect db (run under the parent folder)
-sqlite3 tracker.db ".tables"
-sqlite3 tracker.db "SELECT * FROM projects LIMIT 5;"
+# inspect db (run from project root)
+sqlite3 arcc.db ".tables"
+sqlite3 arcc.db "SELECT * FROM projects LIMIT 5;"
 ```
 
-## Grants Opportunity Database
+## Grants.gov Data
 
-The system includes a separate database for tracking grants.gov opportunities with detailed information including descriptions, award amounts, eligibility requirements, and contact information.
-
-### Initialize Grants Opportunity Database
-
-```bash
-# Create the grants opportunity database
-cd etl
-python init_grants_opportunity_db.py
-```
+Grants.gov opportunities and search metadata are stored in the same `arcc.db` database (tables: `grants_opportunity`, `grants_search_queries`).
 
 ### Fetch and Load Grants Data
 

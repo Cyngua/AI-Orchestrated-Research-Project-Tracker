@@ -8,8 +8,8 @@ Sample Usage:
 python test_pubmed.py \
   --csv ../data/raw_data/faculty.csv \
   --harvester ../etl/pubmed.py \
-  --db ../tracker.db \
-  --schema ../etl/schema.sql \
+  --db arcc.db \
+  --schema ../etl/unified_schema.sql \
   --affiliation "Yale" \
   --num-papers 10 \
   --out ../data/sample_data/pubmed_faculty_recent.json
@@ -134,7 +134,7 @@ def sanity_checks(db_path: Path):
 def parse_args():
     ap = argparse.ArgumentParser(description="Smoke test for PubMed ETL into SQLite.")
     ap.add_argument("--csv", required=True, help="Faculty CSV (must include 'full_name').")
-    ap.add_argument("--db", required=True, help="SQLite DB path, e.g., db/tracker.db")
+    ap.add_argument("--db", required=True, help="SQLite DB path, e.g., arcc.db")
     ap.add_argument("--schema", required=True, help="Schema SQL path, e.g., db/init.sql")
     ap.add_argument("--harvester", required=True, help="Path to harvest_pubmed_by_faculty.py")
     ap.add_argument("--out", required=True, help="Output JSON path, e.g., data/pubmed_recent.json")

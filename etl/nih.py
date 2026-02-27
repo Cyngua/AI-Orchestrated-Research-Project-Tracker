@@ -1,119 +1,59 @@
 """
-nih ETL
+NIH RePORTER ETL
 - Queries via POST /v2/projects/search
-- Normalizes into:
-    grants_core: one per core_project_num
-    grants_fy:   one per fiscal_year slice (linked by grant_id)
-- Example Usage:
-    python nih.py \
-        --terms "abdominal aortic aneurysm" \
-        --fiscal-years 2024 2025 \
-        --limit 200 \
-        -o ../data/sample_data/nih_aaa_2024_2025.json
+- Normalizes into grants_core, grants_fy
+- Can export JSON or load to arcc.db
 
-    # Exact cores (e.g., normalized from PubMed GrantList)
-    python nih.py \
-        --core-project-nums K23DK128569 R01HL123456 \
-        -o ../data/sample_data/nih_by_core.json
+Example:
+    python nih.py --terms "abdominal aortic aneurysm" --fiscal-years 2024 2025 -o nih_aaa.json
+    python nih.py --core-project-nums K23DK128569 -o nih_cores.json --load-db
 """
 
-import argparse, json, sys, time, datetime as dt
-from typing import Dict, List, Any
+import argparse
+import json
+import sys
+import time
+import datetime as dt
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
 import requests
 from tqdm import tqdm
+from pathlib import Path
 
 API_URL = "https://api.reporter.nih.gov/v2/projects/search"
 
-# -------------- CLI ----------------
-def parse_args():
-    ap = argparse.ArgumentParser(description="Fetch funded NIH project data from RePORTER and export JSON.")
-    ap.add_argument("--terms", nargs="+", help='Free-text (e.g., "abdominal aortic aneurysm"). Use quotes for phrases.')
-    ap.add_argument("--activity-codes", nargs="+", help="R01 R21 K23 U01 ...")
-    ap.add_argument("--ics", nargs="+", help="IC codes (e.g., HL NS DK)")
-    ap.add_argument("--fiscal-years", nargs="+", type=int, help="Fiscal years (e.g., 2024 2025)")
-    ap.add_argument("--core-project-nums", nargs="+", help="Exact cores (e.g., K23DK128569)")
-    ap.add_argument("--limit", type=int, default=500, help="Page size (max 500)")
-    ap.add_argument("--max-pages", type=int, default=50, help="Safety stop for pagination")
-    ap.add_argument("--sleep", type=float, default=0.25, help="Seconds to sleep between pages")
-    ap.add_argument("-o", "--out", required=True, help="Output JSON filepath")
-    ap.add_argument("--debug", action="store_true", help="Print meta + first 1–3 raw rows before normalization")
-    return ap.parse_args()
 
-# -------------- Query ----------------
-def build_payload(args, offset: int, limit: int) -> Dict[str, Any]:
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
+def _build_payload(args, offset: int, limit: int) -> Dict[str, Any]:
     criteria: Dict[str, Any] = {}
-
-    # Use text_search for free text
     if args.terms:
         criteria["text_search"] = {"search_text": " ".join(args.terms)}
-
     if args.activity_codes:
         criteria["activity_codes"] = args.activity_codes
-
     if args.ics:
-        # RePORTER accepts 'ic' for IC filter (e.g., HL, DK, NS)
         criteria["ic"] = args.ics
-
     if args.fiscal_years:
         criteria["fiscal_years"] = args.fiscal_years
-
     if args.core_project_nums:
         criteria["core_project_nums"] = args.core_project_nums
 
-    # include_fields = [
-    #     "project_num",
-    #     "core_project_num",
-    #     "project_title",
-    #     "abstract_text",
-    #     "principal_investigators",
-    #     "organization",
-    #     "funding_ics",
-    #     "award_amount",
-    #     "fiscal_year",
-    #     "project_start_date",
-    #     "project_end_date",
-    #     "activity_code",
-    # ]
-    include_fields = [
-        "ProjectNum",
-        "CoreProjectNum",
-        "ProjectTitle",
-        "AbstractText",
-        "PrincipalInvestigators",
-        "Organization",
-        "Agency", # funding institude
-        "AwardAmount",
-        "FiscalYear",
-        "ProjectStartDate",
-        "ProjectEndDate",
-        "ActivityCode",
-    ]
-
     return {
         "criteria": criteria,
-        "include_fields": include_fields,
+        "include_fields": [
+            "ProjectNum", "CoreProjectNum", "ProjectTitle", "AbstractText",
+            "PrincipalInvestigators", "Organization", "Agency",
+            "AwardAmount", "FiscalYear", "ProjectStartDate", "ProjectEndDate", "ActivityCode",
+        ],
         "offset": offset,
         "limit": min(max(1, limit), 500),
     }
 
-def fetch_page(args, offset: int, limit: int) -> Dict[str, Any]:
-    payload = build_payload(args, offset, limit)
-    resp = requests.post(API_URL, json=payload, timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
 
-    if args.debug and offset == 0:
-        results = data.get("results", [])
-        sample = results[:3]
-        print("\n=== DEBUG: raw response (first page) ===")
-        print("criteria:", json.dumps(payload["criteria"], indent=2))
-        print("meta:", json.dumps(data.get("meta", {}), indent=2))
-        print("sample results:", json.dumps(sample, indent=2)[:4000], "...\n")
-
-    return data
-
-# -------------- Normalize ----------------
-def infer_status(start_iso: str | None, end_iso: str | None) -> str:
+def _infer_status(start_iso: str | None, end_iso: str | None) -> str:
     today = dt.date.today()
     try:
         if end_iso:
@@ -123,14 +63,36 @@ def infer_status(start_iso: str | None, end_iso: str | None) -> str:
         pass
     return "unknown"
 
+
+# -----------------------------------------------------------------------------
+# fetch
+# -----------------------------------------------------------------------------
+
+def fetch(args, offset: int, limit: int) -> Dict[str, Any]:
+    """Fetch one page of raw results from NIH RePORTER API."""
+    payload = _build_payload(args, offset, limit)
+    resp = requests.post(API_URL, json=payload, timeout=60)
+    resp.raise_for_status()
+    data = resp.json()
+    if getattr(args, "debug", False) and offset == 0:
+        results = data.get("results", [])
+        print("\n=== DEBUG: raw response (first page) ===")
+        print("criteria:", json.dumps(payload["criteria"], indent=2))
+        print("sample:", json.dumps(results[:3], indent=2)[:2000], "...\n")
+    return data
+
+
+# -----------------------------------------------------------------------------
+# normalize
+# -----------------------------------------------------------------------------
+
 def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Input rows are one-per-fiscal-year.
-    Output:
-      grants_core: list of core-level dicts with fields (lower_snake_case)
-      grants_fy:   list of per-year dicts linked by grant_id (local numeric)
+    Normalize raw RePORTER rows into grants_core and grants_fy.
+    Input: one row per fiscal year. 
+    Output: grants_core, grants_fy.
     """
-    core_map: Dict[str, Dict[str, Any]] = {}  # core_project_num -> core dict
+    core_map: Dict[str, Dict[str, Any]] = {}
     fy_rows: List[Dict[str, Any]] = []
 
     for row in results:
@@ -140,14 +102,13 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         start = row.get("project_start_date")
         end = row.get("project_end_date")
-        status = infer_status(start, end)
+        status = _infer_status(start, end)
         mech = row.get("activity_code")
         org = (row.get("organization") or {}).get("org_name")
         pis = row.get("principal_investigators") or []
         pi_names = [pi.get("full_name") for pi in pis if isinstance(pi, dict) and pi.get("full_name")]
         ics = [fic.get("ic_code") for fic in (row.get("funding_ics") or []) if fic.get("ic_code")]
 
-        # init or update core record
         if core not in core_map:
             core_map[core] = {
                 "core_project_num": core,
@@ -165,12 +126,10 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             }
         else:
             c = core_map[core]
-            # span
             if start and (not c["project_start"] or start < c["project_start"]):
                 c["project_start"] = start
             if end and (not c["project_end"] or end > c["project_end"]):
                 c["project_end"] = end
-            # latest FY snapshot
             fy = row.get("fiscal_year")
             if isinstance(fy, int) and (c["max_fiscal_year"] is None or fy >= c["max_fiscal_year"]):
                 c["max_fiscal_year"] = fy
@@ -184,9 +143,8 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                 c["mechanism"] = mech
             c["funding_ics"] = sorted(list({*c["funding_ics"], *ics}))
 
-        # per-year slice
         fy_rows.append({
-            "core_project_num": core,                # useful before DB IDs exist
+            "core_project_num": core,
             "project_num": row.get("project_num"),
             "fiscal_year": row.get("fiscal_year"),
             "total_cost_fy": row.get("award_amount"),
@@ -197,7 +155,6 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             "funding_ics": ics,
         })
 
-    # assign local IDs so grants_fy can reference core
     core_list = []
     id_map: Dict[str, int] = {}
     for idx, core_num in enumerate(sorted(core_map.keys()), start=1):
@@ -224,7 +181,7 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         if core_num not in id_map:
             continue
         fy_list.append({
-            "grant_id": id_map[core_num],          # will map to grants_core.id later
+            "grant_id": id_map[core_num],
             "project_num": r["project_num"],
             "fiscal_year": r["fiscal_year"],
             "total_cost_fy": r["total_cost_fy"],
@@ -237,41 +194,58 @@ def normalize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     return {"grants_core": core_list, "grants_fy": fy_list}
 
-# -------------- Main ----------------
-def main():
-    args = parse_args()
 
-    if not any([args.terms, args.activity_codes, args.ics, args.fiscal_years, args.core_project_nums]):
-        print("ERROR: Provide at least one of --terms / --activity-codes / --ics / --fiscal-years / --core-project-nums", file=sys.stderr)
-        sys.exit(2)
+# -----------------------------------------------------------------------------
+# run_search
+# -----------------------------------------------------------------------------
 
+def run_search(
+    terms: List[str] = None,
+    activity_codes: List[str] = None,
+    ics: List[str] = None,
+    fiscal_years: List[int] = None,
+    core_project_nums: List[str] = None,
+    limit: int = 500,
+    max_pages: int = 50,
+    sleep: float = 0.25,
+    debug: bool = False,
+) -> Dict[str, Any]:
+    """Run full search, paginate, normalize, return payload."""
+    args = SimpleNamespace(
+        terms=terms or [],
+        activity_codes=activity_codes or [],
+        ics=ics or [],
+        fiscal_years=fiscal_years or [],
+        core_project_nums=core_project_nums or [],
+        limit=limit,
+        max_pages=max_pages,
+        sleep=sleep,
+        debug=debug,
+    )
     all_results: List[dict] = []
     offset = 0
-    print(f"Loading the first {args.max_pages} pages from the RePorter...")
-    for _ in tqdm(range(args.max_pages)):
-        # System doesn't support offset greater than 14999
+
+    for _ in tqdm(range(args.max_pages), desc="NIH RePORTER"):
         if offset > 14999:
             break
-        data = fetch_page(args, offset, args.limit)
+        data = fetch(args, offset, args.limit)
         results = data.get("results", [])
         if not results:
             break
         all_results.extend(results)
         offset += len(results)
-        # stop if last page
         if len(results) < args.limit:
             break
         time.sleep(args.sleep)
 
     normalized = normalize(all_results)
-
-    out = {
+    return {
         "query": {
-            "terms": args.terms,
-            "activity_codes": args.activity_codes,
-            "ics": args.ics,
-            "fiscal_years": args.fiscal_years,
-            "core_project_nums": args.core_project_nums,
+            "terms": terms,
+            "activity_codes": activity_codes,
+            "ics": ics,
+            "fiscal_years": fiscal_years,
+            "core_project_nums": core_project_nums,
             "retrieved": len(all_results),
             "timestamp": dt.datetime.utcnow().isoformat() + "Z",
         },
@@ -279,11 +253,121 @@ def main():
         "grants_fy": normalized["grants_fy"],
     }
 
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
 
-    print(f"Saved NIH RePORTER data to {args.out}")
-    print(f"  cores: {len(out['grants_core'])}, fy_rows: {len(out['grants_fy'])}, raw_results: {len(all_results)}")
+# -----------------------------------------------------------------------------
+# load_data
+# -----------------------------------------------------------------------------
+
+def load_data(payload: Dict[str, Any], db_path: str = "arcc.db") -> bool:
+    """Load normalized grants_core and grants_fy into arcc.db."""
+    import sqlite3
+
+    if not Path(db_path).exists():
+        print(f" Database not found: {db_path}")
+        print(" Run 'python etl/init_db.py' first")
+        return False
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        cur = conn.cursor()
+        core_list = payload.get("grants_core", [])
+        fy_list = payload.get("grants_fy", [])
+        core_id_map: Dict[str, int] = {}
+
+        for c in core_list:
+            cur.execute("""
+                INSERT INTO grants_core (core_project_num, agency, organization, status, mechanism)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(core_project_num) DO UPDATE SET
+                    agency=excluded.agency, status=excluded.status, mechanism=excluded.mechanism
+            """, (
+                c["core_project_num"],
+                c.get("agency", "NIH"),
+                c.get("latest_org_name") or "YALE UNIVERSITY",
+                c.get("status", "unknown"),
+                c.get("mechanism"),
+            ))
+            cur.execute("SELECT id FROM grants_core WHERE core_project_num = ?", (c["core_project_num"],))
+            core_id_map[c["core_project_num"]] = cur.fetchone()[0]
+
+        for fy in fy_list:
+            core_num = fy.get("core_project_num")
+            if core_num not in core_id_map:
+                continue
+            grant_id = core_id_map[core_num]
+            cur.execute("""
+                INSERT INTO grants_fy (grant_id, project_num, fiscal_year, award_amount)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(grant_id, fiscal_year) DO UPDATE SET
+                    project_num=excluded.project_num, award_amount=excluded.award_amount
+            """, (grant_id, fy.get("project_num", ""), fy.get("fiscal_year"), fy.get("total_cost_fy")))
+
+        conn.commit()
+        print(f" Loaded {len(core_list)} grants_core, {len(fy_list)} grants_fy into {db_path}")
+        return True
+    except Exception as e:
+        print(f" Error loading data: {e}")
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+# -----------------------------------------------------------------------------
+# parse_args, main
+# -----------------------------------------------------------------------------
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Fetch NIH RePORTER data.")
+    ap.add_argument("--terms", nargs="+", help='Free-text search.')
+    ap.add_argument("--activity-codes", nargs="+", help="R01 R21 K23 ...")
+    ap.add_argument("--ics", nargs="+", help="IC codes (HL NS DK)")
+    ap.add_argument("--fiscal-years", nargs="+", type=int, help="Fiscal years")
+    ap.add_argument("--core-project-nums", nargs="+", help="Exact cores")
+    ap.add_argument("--limit", type=int, default=500)
+    ap.add_argument("--max-pages", type=int, default=50)
+    ap.add_argument("--sleep", type=float, default=0.25)
+    ap.add_argument("-o", "--out", help="Output JSON filepath")
+    ap.add_argument("--load-db", action="store_true", help="Load into arcc.db")
+    ap.add_argument("--db", default="arcc.db", help="Database path")
+    ap.add_argument("--debug", action="store_true")
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    if not args.out and not args.load_db:
+        print(" Provide -o/--out and/or --load-db")
+        return
+    if not any([args.terms, args.activity_codes, args.ics, args.fiscal_years, args.core_project_nums]):
+        print("ERROR: Provide at least one of --terms / --activity-codes / --ics / --fiscal-years / --core-project-nums", file=sys.stderr)
+        sys.exit(2)
+
+    payload = run_search(
+        terms=args.terms,
+        activity_codes=args.activity_codes,
+        ics=args.ics,
+        fiscal_years=args.fiscal_years,
+        core_project_nums=args.core_project_nums,
+        limit=args.limit,
+        max_pages=args.max_pages,
+        sleep=args.sleep,
+        debug=args.debug,
+    )
+
+    if args.load_db:
+        load_data(payload, args.db)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print(f"Saved to {args.out}")
+
+    cores = len(payload["grants_core"])
+    fy_rows = len(payload["grants_fy"])
+    print(f" cores: {cores}, fy_rows: {fy_rows}")
+
 
 if __name__ == "__main__":
     main()

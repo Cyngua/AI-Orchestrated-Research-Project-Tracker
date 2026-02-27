@@ -112,8 +112,8 @@ def get_summary_stats(db_path: str) -> Dict[str, Any]:
 
 def main():
     parser = argparse.ArgumentParser(description="Query grants opportunity data")
-    parser.add_argument("--db", default="grants_opportunity.db", 
-                       help="Path to the grants opportunity database file")
+    parser.add_argument("--db", default="arcc.db", 
+                       help="Path to the database file (default: arcc.db)")
     parser.add_argument("--status", help="Filter by opportunity status")
     parser.add_argument("--agency", help="Filter by agency (partial match)")
     parser.add_argument("--keyword", help="Filter by keyword in title")

@@ -26,8 +26,7 @@ except ImportError:
     def is_gpt_enabled() -> bool:
         return False
 
-DB_PATH = "tracker.db"
-GRANTS_DB_PATH = "grants_opportunity.db"
+DB_PATH = "arcc.db"
 
 # ---------- Helpers ----------
 def _db_exists() -> bool:
@@ -41,14 +40,10 @@ def _db_mtime() -> float:
         return 0.0
 
 def _grants_db_exists() -> bool:
-    return os.path.exists(GRANTS_DB_PATH)
+    return _db_exists()
 
 def _grants_db_mtime() -> float:
-    """Hashable signal that invalidates caches when the grants DB file changes."""
-    try:
-        return os.path.getmtime(GRANTS_DB_PATH)
-    except OSError:
-        return 0.0
+    return _db_mtime()
 
 # ---------- Data access ----------
 @st.cache_resource
@@ -291,7 +286,7 @@ def fetch_grants_opportunities_cached(grants_db_mtime: float, status_filter: str
             }
         ])
     
-    conn = get_conn(GRANTS_DB_PATH)
+    conn = get_conn(DB_PATH)
     
     # Build query with optional filters
     where_conditions = []
@@ -358,7 +353,7 @@ def get_grants_filtered_count_cached(grants_db_mtime: float, status_filter: str 
     if not _grants_db_exists():
         return 0
     
-    conn = get_conn(GRANTS_DB_PATH)
+    conn = get_conn(DB_PATH)
     
     # Build query with optional filters (same logic as fetch_grants_opportunities_cached)
     where_conditions = []
@@ -404,7 +399,7 @@ def get_grants_stats_cached(grants_db_mtime: float):
     if not _grants_db_exists():
         return {"total": 0, "by_status": {}, "by_agency": {}}
     
-    conn = get_conn(GRANTS_DB_PATH)
+    conn = get_conn(DB_PATH)
     
     # Total count
     total_df = pd.read_sql_query("SELECT COUNT(*) as total FROM grants_opportunity", conn)
@@ -1068,7 +1063,7 @@ elif page == "AI Services":
                                         except sqlite3.OperationalError:
                                             ai_columns_exist = False
                                             st.warning("AI columns not found in database. Please run the migration script first:")
-                                            st.code("sqlite3 tracker.db < etl/add_ai_fields.sql")
+                                            st.code("python etl/init_db.py")
                                         else:
                                             import asyncio
                                             from llm.gpt_service import summarize_and_tag_project
@@ -1134,7 +1129,7 @@ elif page == "AI Services":
                                 st.rerun()
                             except sqlite3.OperationalError:
                                 st.warning("AI columns not found. Please run migration first:")
-                                st.code("sqlite3 tracker.db < etl/add_ai_fields.sql")
+                                st.code("python etl/init_db.py")
                 
                 st.divider()
                 
