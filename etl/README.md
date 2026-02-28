@@ -29,9 +29,28 @@ sqlite3 arcc.db ".tables"
 sqlite3 arcc.db "SELECT * FROM projects LIMIT 5;"
 ```
 
+## Pipeline
+
+Run multiple data sources in one command. Use flags or `--sources` to select what to fetch:
+
+```bash
+# Fetch only grants opportunities (quick update)
+python etl/pipeline.py --grantsgov
+
+# Fetch pubmed + grantsgov
+python etl/pipeline.py --pubmed --grantsgov
+
+# Fetch all (honors PIPELINE_FETCH_* env toggles)
+python etl/pipeline.py --all
+```
+
+**Configuration:** `config/pipeline_config.py` defines default params. Env vars `PIPELINE_FETCH_PUBMED`, `PIPELINE_FETCH_NIH`, `PIPELINE_FETCH_GRANTSGOV` (true/false) control which sources run with `--all`.
+
+---
+
 ## Grants.gov Data
 
-Grants.gov opportunities and search metadata are stored in the same `arcc.db` database (tables: `grants_opportunity`, `grants_search_queries`).
+Grants.gov opportunities and search metadata are stored in the same `arcc.db` database (tables: `grants_opportunity`, `grants_search_queries`). Only **posted** and **forecasted** opportunities are stored (closed/archived are skipped on load).
 
 ### Fetch and Load Grants Data
 
@@ -77,6 +96,9 @@ python etl/grantsgov.py \
   --pages 1 \
   --details \
   --load-db
+
+# Or load from previously saved JSON (no fetch)
+python etl/grantsgov.py --load-from-json etl/grants.json --load-db
 ```
 
 ### Query Grants Data

@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS grants_opportunity (
   title                  TEXT NOT NULL,
   agency_code            TEXT,                               -- e.g., 'HHS-CDC-HHSCDCERA'
   agency_name            TEXT,                               -- e.g., 'Centers for Disease Control...'
-  opp_status             TEXT CHECK (opp_status IN ('posted','forecasted','closed','archived')),
+  opp_status             TEXT CHECK (opp_status IN ('posted','forecasted','closed','archived')),  -- only actionable for PIs
   doc_type               TEXT CHECK (doc_type IN ('synopsis','forecast','full_announcement')),
   open_date              DATE,
   close_date             DATE,

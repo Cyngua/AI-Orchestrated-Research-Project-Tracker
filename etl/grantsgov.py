@@ -148,7 +148,12 @@ def normalize(hit: Dict[str, Any], fetch_details: bool = False) -> Dict[str, Any
         if opp_id:
             details = _fetch_opportunity_details(opp_id)
             if details:
-                return _normalize_detailed_hit(details)
+                result = _normalize_detailed_hit(details)
+                # Detailed API often returns empty "ost"; fall back to search hit's oppStatus
+                if not (result.get("opp_status") or "").strip():
+                    fallback = (hit.get("oppStatus") or "").strip().lower()
+                    result["opp_status"] = fallback if fallback in ("posted", "forecasted", "closed", "archived") else "posted"
+                return result
     return _normalize_hit(hit)
 
 
@@ -234,9 +239,10 @@ def load_data(results: List[Dict[str, Any]], query_info: Dict[str, Any], db_path
             None,
         ))
 
-        valid = [o for o in results if o.get("grantsgov_id")]
-        if len(valid) < len(results):
-            print(f" Filtered out {len(results) - len(valid)} opportunities without grantsgov_id")
+        valid = [opp for opp in results if opp.get('grantsgov_id') is not None]
+        skipped = len(results) - len(valid)
+        if skipped:
+            print(f" Filtered out {skipped} opportunities (no grantsgov_id)")
         if not valid:
             print(" No valid opportunities to load")
             return True
