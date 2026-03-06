@@ -1,7 +1,7 @@
 # Database and data files
 /data/
 # Seed database files are included in the repository
-# *.db
+*.db
 
 # Configurations
 /config/.env
