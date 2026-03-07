@@ -25,7 +25,7 @@ import xml.dom.minidom as minidom
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from db_helper import connect_db, upsert_person, upsert_pub_and_link
+from pubmed_helper import connect_db, upsert_person, upsert_pub_and_link
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 

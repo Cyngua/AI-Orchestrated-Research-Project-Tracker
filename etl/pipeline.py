@@ -1,6 +1,7 @@
 """
 Unified data fetch pipeline.
 Runs PubMed, NIH RePORTER, and/or Grants.gov fetchers in one place.
+Also handles project generation from publications (auto) and synthetic projects (on-demand).
 
 Examples:
     # Fetch only grants opportunities (e.g. quick update)
@@ -14,6 +15,12 @@ Examples:
 
     # Use env toggles (PIPELINE_FETCH_GRANTSGOV=false to skip grantsgov)
     python etl/pipeline.py --all
+
+    # Generate synthetic ongoing projects (on-demand)
+    python etl/pipeline.py --synthetic --num-per-pi 5
+
+    # Just convert publications to projects (manual trigger)
+    python etl/pipeline.py --projects-from-pubs
 """
 
 import argparse
@@ -97,7 +104,7 @@ def run_grantsgov(db_path: str, keyword: str = None, **kwargs) -> bool:
         keyword=keyword,
         rows=cfg.get("rows", 50),
         pages=cfg.get("pages", 2),
-        statuses=cfg.get("statuses", "posted|forecasted"),
+        statuses=cfg.get("statuses"),
         aln=cfg.get("aln"),
         fetch_details=cfg.get("details", True),
     )
@@ -107,9 +114,35 @@ def run_grantsgov(db_path: str, keyword: str = None, **kwargs) -> bool:
     return success
 
 
+def run_projects_from_pubs(db_path: str) -> bool:
+    """Convert publications to inactive projects (auto after pubmed fetch)."""
+    from etl.generate_projects import run_projects_from_publications
+
+    print("\n=== Publications → Projects ===")
+    result = run_projects_from_publications(db_path)
+    if result["success"]:
+        print(f" Created {result['projects_created']} inactive projects from {result['pubs_processed']} publications")
+        return True
+    print(f" Error: {result.get('error')}")
+    return False
+
+
+def run_synthetic(db_path: str, num_per_pi: int = 3, pi_ids: list = None) -> bool:
+    """Generate synthetic ongoing projects for PIs (on-demand)."""
+    from etl.generate_projects import run_synthetic_projects
+
+    print("\n=== Synthetic Projects ===")
+    result = run_synthetic_projects(db_path, num_per_pi=num_per_pi, pi_ids=pi_ids)
+    if result["success"]:
+        print(f" Created {result['projects_created']} synthetic projects for {result['pis_processed']} PIs")
+        return True
+    print(f" Error: {result.get('error')}")
+    return False
+
+
 def parse_args():
     ap = argparse.ArgumentParser(
-        description="Unified data fetch pipeline for PubMed, NIH, Grants.gov.",
+        description="Unified data fetch pipeline for PubMed, NIH, Grants.gov, and project generation.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -123,6 +156,16 @@ def parse_args():
         metavar="LIST",
         help="Comma-separated: pubmed,nih,grantsgov (alternative to flags)",
     )
+
+    # Project generation
+    ap.add_argument("--projects-from-pubs", action="store_true",
+                    help="Convert publications to inactive projects (runs auto after pubmed)")
+    ap.add_argument("--synthetic", action="store_true",
+                    help="Generate synthetic ongoing projects for PIs (on-demand)")
+    ap.add_argument("--num-per-pi", type=int, default=3,
+                    help="Number of synthetic projects per PI")
+    ap.add_argument("--skip-auto-projects", action="store_true",
+                    help="Skip auto pub→project conversion after pubmed fetch")
 
     # Common
     ap.add_argument("--db", default="arcc.db", help="Database path")
@@ -164,8 +207,14 @@ def main():
         run_pubmed_flag = fetch_pubmed_enabled()
         run_nih_flag = fetch_nih_enabled()
         run_grantsgov_flag = fetch_grantsgov_enabled()
-    elif not (run_pubmed_flag or run_nih_flag or run_grantsgov_flag):
-        print(" Specify at least one source: --pubmed, --nih, --grantsgov, --sources pubmed,nih,grantsgov, or --all")
+
+    # Check if any source or project generation is requested
+    any_fetch = run_pubmed_flag or run_nih_flag or run_grantsgov_flag
+    any_project = args.projects_from_pubs or args.synthetic
+    if not any_fetch and not any_project:
+        print(" Specify at least one action:")
+        print("   Data fetch: --pubmed, --nih, --grantsgov, --sources, --all")
+        print("   Projects:   --projects-from-pubs, --synthetic")
         sys.exit(1)
 
     db_path = args.db
@@ -179,6 +228,7 @@ def main():
     print(f"Running pipeline...")
     results = {}
 
+    # --- Data Fetch ---
     if run_pubmed_flag:
         results["pubmed"] = run_pubmed(
             db_path,
@@ -186,8 +236,11 @@ def main():
             affiliation=args.pubmed_affiliation,
             num_papers=args.pubmed_num_papers,
         )
+        # Auto: convert publications to projects after pubmed fetch
+        if results["pubmed"] and not args.skip_auto_projects:
+            results["pub_to_project"] = run_projects_from_pubs(db_path)
     else:
-        results["pubmed"] = None  # skipped
+        results["pubmed"] = None
 
     if run_nih_flag:
         results["nih"] = run_nih(
@@ -208,6 +261,13 @@ def main():
         )
     else:
         results["grantsgov"] = None
+
+    # --- Project Generation (manual triggers) ---
+    if args.projects_from_pubs and "pub_to_project" not in results:
+        results["pub_to_project"] = run_projects_from_pubs(db_path)
+
+    if args.synthetic:
+        results["synthetic"] = run_synthetic(db_path, num_per_pi=args.num_per_pi)
 
     print("\n=== Pipeline done ===")
     for name, ok in results.items():

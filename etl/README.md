@@ -46,6 +46,36 @@ python etl/pipeline.py --all
 
 **Configuration:** `config/pipeline_config.py` defines default params. Env vars `PIPELINE_FETCH_PUBMED`, `PIPELINE_FETCH_NIH`, `PIPELINE_FETCH_GRANTSGOV` (true/false) control which sources run with `--all`.
 
+### Project Generation
+
+Projects are generated from two sources:
+
+1. **Publications (auto)**: After a PubMed fetch, publications are automatically converted to **inactive** projects. Each publication becomes a project with its authors linked.
+
+2. **Synthetic Projects (on-demand)**: Generate ongoing projects based on PI research focus. Uses medical keywords from publications to create realistic project titles.
+
+```bash
+# Auto: runs after --pubmed fetch (unless --skip-auto-projects)
+python etl/pipeline.py --pubmed
+
+# Skip auto conversion
+python etl/pipeline.py --pubmed --skip-auto-projects
+
+# Manual: just convert pubs to projects
+python etl/pipeline.py --projects-from-pubs
+
+# On-demand: generate synthetic ongoing projects
+python etl/pipeline.py --synthetic --num-per-pi 5
+
+# Standalone script
+python etl/generate_projects.py --from-pubs --db arcc.db
+python etl/generate_projects.py --synthetic --num-per-pi 3 --db arcc.db
+```
+
+**Project statuses:**
+- `inactive`: From publications (completed research)
+- `idea`, `planning`, `data-collection`, `analysis`, `manuscript`, `submitted`: Synthetic ongoing projects
+
 ---
 
 ## Grants.gov Data
@@ -85,61 +115,3 @@ python etl/grantsgov.py \
   --details \
   -o data/sample_data/grantsgov_health_vascular_details.json
 ```
-
-#### Direct Database Loading
-```bash
-# Load directly into database (recommended)
-python etl/grantsgov.py \
-  --keyword "health research" \
-  --statuses "posted|forecasted" \
-  --rows 20 \
-  --pages 1 \
-  --details \
-  --load-db
-
-# Or load from previously saved JSON (no fetch)
-python etl/grantsgov.py --load-from-json etl/grants.json --load-db
-```
-
-### Query Grants Data
-
-```bash
-# View summary statistics
-python tests/query_grants_opportunity.py --stats
-
-# Query opportunities with filters
-python tests/query_grants_opportunity.py \
-  --status "posted" \
-  --agency "NIH" \
-  --keyword "health" \
-  --limit 5
-
-# View all recent opportunities
-python tests/query_grants_opportunity.py --limit 10
-```
-
-### Available Data Fields
-
-The grants opportunity database captures comprehensive information:
-
-**Basic Fields:**
-- Opportunity ID, number, title
-- Agency information (code, name)
-- Status (posted, forecasted, closed, archived)
-- Dates (open, close, post, archive)
-- Document type
-
-**Detailed Fields (with --details flag):**
-- Full description/abstract
-- Award amounts (ceiling, floor)
-- Cost sharing requirements
-- Applicant eligibility requirements
-- Agency contact information (name, phone, email)
-- Funding description links
-- Revision and metadata
-
-**Categorical Data:**
-- Funding instruments (Grant, Cooperative Agreement, etc.)
-- Funding activity categories (Health, Education, etc.)
-- Applicant types (Universities, Non-profits, etc.)
-- CFDA numbers and program titles
