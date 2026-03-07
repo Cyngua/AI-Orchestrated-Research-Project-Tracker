@@ -277,10 +277,11 @@ def load_data(payload: Dict[str, Any], db_path: str = "arcc.db") -> bool:
 
         for c in core_list:
             cur.execute("""
-                INSERT INTO grants_core (core_project_num, agency, organization, status, mechanism)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO grants_core (core_project_num, agency, organization, status, mechanism, fetched_at, is_active)
+                VALUES (?, ?, ?, ?, ?, datetime('now'), 1)
                 ON CONFLICT(core_project_num) DO UPDATE SET
-                    agency=excluded.agency, status=excluded.status, mechanism=excluded.mechanism
+                    agency=excluded.agency, status=excluded.status, mechanism=excluded.mechanism,
+                    fetched_at=datetime('now'), is_active=1
             """, (
                 c["core_project_num"],
                 c.get("agency", "NIH"),

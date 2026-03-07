@@ -823,7 +823,7 @@ elif page == "PI Grant Matching":
         
         # Import matching utilities
         try:
-            from pi_matching_utils import (
+            from app.pi_matching_utils import (
                 apply_binary_filters, 
                 compute_pi_grant_match_score
             )
@@ -1152,7 +1152,7 @@ elif page == "AI Services":
                                     # Get funding matches (from PI Grant Matching)
                                     funding_matches = []
                                     try:
-                                        from pi_matching_utils import compute_pi_grant_match_score
+                                        from app.pi_matching_utils import compute_pi_grant_match_score
                                         # Get top grant opportunities
                                         opps = fetch_grants_opportunities_cached(grants_db_mtime, None, None, None, None, None, None, None, 20, 0)
                                         for _, opp in opps.iterrows():

@@ -25,7 +25,10 @@ import xml.dom.minidom as minidom
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from pubmed_helper import connect_db, upsert_person, upsert_pub_and_link
+from pubmed_helper import (
+    connect_db, upsert_person, upsert_pub_and_link,
+    validate_author_in_publication, check_duplicate_pmid
+)
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
@@ -257,14 +260,24 @@ def run_search(
 # load_data
 # -----------------------------------------------------------------------------
 
-def load_data(payload: Dict[str, Any], db_path: str = "arcc.db") -> bool:
-    """Persist payload to arcc.db (people, pubs, author_pub_relation)."""
+def load_data(payload: Dict[str, Any], db_path: str = "arcc.db", validate: bool = True) -> bool:
+    """Persist payload to arcc.db (people, pubs, author_pub_relation).
+    
+    Args:
+        payload: Data from run_search
+        db_path: Database path
+        validate: If True, validates author appears in publication authors
+    
+    Returns:
+        True if successful
+    """
     if not Path(db_path).exists():
         print(f" Database not found: {db_path}")
         print(" Run 'python etl/init_db.py' first")
         return False
 
     conn = connect_db(db_path)
+    stats = {"new": 0, "updated": 0, "skipped_validation": 0, "skipped_duplicate": 0}
     try:
         for block in payload.get("data", []):
             full_name = block["faculty_full_name"]
@@ -274,12 +287,31 @@ def load_data(payload: Dict[str, Any], db_path: str = "arcc.db") -> bool:
             try:
                 person_id = upsert_person(conn, norm, role="PI", affiliation=aff)
                 for rec in records:
+                    pmid = rec.get("pmid")
+                    authors = rec.get("authors", [])
+
+                    if validate and full_name:
+                        is_valid, _ = validate_author_in_publication(full_name, authors)
+                        if not is_valid:
+                            stats["skipped_validation"] += 1
+                            continue
+
+                    existing_id = check_duplicate_pmid(conn, pmid)
+                    if existing_id:
+                        stats["updated"] += 1
+                    else:
+                        stats["new"] += 1
+
                     upsert_pub_and_link(conn, rec, project_id=None)
                 conn.commit()
             except Exception as e:
                 conn.rollback()
                 print(f"[ERROR] persist failed for {full_name}: {e}")
-        print(f" Persisted to {db_path}")
+
+        total = stats["new"] + stats["updated"]
+        print(f" Persisted {total} pubs ({stats['new']} new, {stats['updated']} updated)")
+        if stats["skipped_validation"]:
+            print(f" Skipped {stats['skipped_validation']} (author not in pub)")
         return True
     finally:
         conn.close()

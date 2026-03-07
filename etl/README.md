@@ -76,6 +76,24 @@ python etl/generate_projects.py --synthetic --num-per-pi 3 --db arcc.db
 - `inactive`: From publications (completed research)
 - `idea`, `planning`, `data-collection`, `analysis`, `manuscript`, `submitted`: Synthetic ongoing projects
 
+### Temporal Metadata & Data Freshness
+
+All fetched data includes temporal tracking:
+- `fetched_at`: Timestamp when the record was fetched/updated
+- `is_active`: Soft label (1=active, 0=stale) based on 3-year rule
+
+```bash
+# Refresh is_active flags for all tables (marks data older than 3 years as inactive)
+python etl/pipeline.py --refresh-is-active
+
+# Custom threshold (e.g., 5 years)
+python etl/pipeline.py --refresh-is-active --active-years 5
+```
+
+**Data Validation:**
+- **Duplicates**: UPSERT patterns prevent duplicate records (based on PMID, grant number, etc.)
+- **Author matching**: PubMed publications are validated to ensure the faculty member appears in the author list
+
 ---
 
 ## Grants.gov Data

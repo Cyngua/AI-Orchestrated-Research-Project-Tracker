@@ -249,14 +249,27 @@ def load_data(results: List[Dict[str, Any]], query_info: Dict[str, Any], db_path
 
         for opp in valid:
             cur.execute("""
-                INSERT OR REPLACE INTO grants_opportunity
+                INSERT INTO grants_opportunity
                 (grantsgov_id, opportunity_number, title, agency_code, agency_name,
                  opp_status, doc_type, open_date, close_date, post_date, archive_date,
                  opportunity_category, description, award_ceiling, award_floor, cost_sharing,
                  applicant_eligibility, agency_contact_name, agency_contact_phone,
                  agency_contact_email, funding_desc_link, revision, listed, publisher_uid,
-                 modified_comments)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 modified_comments, fetched_at, is_active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 1)
+                ON CONFLICT(grantsgov_id) DO UPDATE SET
+                    opportunity_number=excluded.opportunity_number, title=excluded.title,
+                    agency_code=excluded.agency_code, agency_name=excluded.agency_name,
+                    opp_status=excluded.opp_status, doc_type=excluded.doc_type,
+                    open_date=excluded.open_date, close_date=excluded.close_date,
+                    post_date=excluded.post_date, archive_date=excluded.archive_date,
+                    opportunity_category=excluded.opportunity_category, description=excluded.description,
+                    award_ceiling=excluded.award_ceiling, award_floor=excluded.award_floor,
+                    cost_sharing=excluded.cost_sharing, applicant_eligibility=excluded.applicant_eligibility,
+                    agency_contact_name=excluded.agency_contact_name, agency_contact_phone=excluded.agency_contact_phone,
+                    agency_contact_email=excluded.agency_contact_email, funding_desc_link=excluded.funding_desc_link,
+                    revision=excluded.revision, listed=excluded.listed, publisher_uid=excluded.publisher_uid,
+                    modified_comments=excluded.modified_comments, fetched_at=datetime('now'), is_active=1
             """, (
                 opp.get("grantsgov_id"),
                 opp.get("opportunity_number"),

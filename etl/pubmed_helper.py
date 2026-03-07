@@ -4,7 +4,10 @@ helper functions to feed fetched data into the sqlite database
 import sqlite3
 import json
 import re
-from typing import List, Dict, Any, Optional
+from datetime import datetime, timedelta
+from typing import List, Dict, Any, Optional, Tuple
+
+ACTIVE_YEARS = 3  # Data fetched within this many years is considered active
 
 def connect_db(db_path: str) -> sqlite3.Connection:
     cxn = sqlite3.connect(db_path)
@@ -45,8 +48,8 @@ def normalize_author_name(author_data: Dict[str, str]) -> Dict[str, str]:
 def upsert_person(cxn: sqlite3.Connection, norm: dict, role: str = "PI", affiliation: Optional[str] = None) -> int:
     """Upsert a person into the people table with enhanced data handling."""
     cur = cxn.cursor()
+    now = get_current_timestamp()
     
-    # Check if person already exists by first_name + last_name
     cur.execute("""
         SELECT id FROM people
         WHERE first_name = ? AND last_name = ?
@@ -56,26 +59,28 @@ def upsert_person(cxn: sqlite3.Connection, norm: dict, role: str = "PI", affilia
     
     if existing_row:
         person_id = int(existing_row[0])
-        # Update affiliation if provided and more detailed
         if affiliation and affiliation.strip():
             cur.execute("""
                 UPDATE people 
-                SET affiliation = ?, full_name = COALESCE(NULLIF(full_name, ''), ?)
+                SET affiliation = ?, full_name = COALESCE(NULLIF(full_name, ''), ?),
+                    fetched_at = ?, is_active = 1
                 WHERE id = ?
-            """, (affiliation, norm.get("full", ""), person_id))
+            """, (affiliation, norm.get("full", ""), now, person_id))
+        else:
+            cur.execute("UPDATE people SET fetched_at = ?, is_active = 1 WHERE id = ?", (now, person_id))
         return person_id
     else:
-        # Insert new person
         cur.execute("""
-            INSERT INTO people(first_name, last_name, middle_name, full_name, affiliation, role)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT INTO people(first_name, last_name, middle_name, full_name, affiliation, role, fetched_at, is_active)
+            VALUES(?, ?, ?, ?, ?, ?, ?, 1)
         """, (
             norm["first"], 
             norm["last"], 
             norm.get("middle", ""), 
             norm.get("full", ""), 
             affiliation, 
-            role
+            role,
+            now
         ))
         return cur.lastrowid
 
@@ -154,22 +159,23 @@ def upsert_pub_and_link(cxn: sqlite3.Connection, rec: dict, project_id: Optional
     authors_json = json.dumps(rec.get("authors", []), ensure_ascii=False)
     grants_json = json.dumps(rec.get("grants", []), ensure_ascii=False)
     abstract = rec.get("abstract", "")
+    now = get_current_timestamp()
     
-    # Try to insert with abstract column, fall back to without if column doesn't exist
     try:
         cur.execute("""
-            INSERT INTO pubs(pmid, title, journal, year, authors_json, grants_json, abstract)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pubs(pmid, title, journal, year, authors_json, grants_json, abstract, fetched_at, is_active)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1)
             ON CONFLICT(pmid) DO UPDATE SET
                 title=excluded.title,
                 journal=excluded.journal,
                 year=COALESCE(excluded.year, pubs.year),
                 authors_json=excluded.authors_json,
                 grants_json=excluded.grants_json,
-                abstract=excluded.abstract
-        """, (rec["pmid"], rec.get("title"), rec.get("journal"), rec.get("year"), authors_json, grants_json, abstract))
+                abstract=excluded.abstract,
+                fetched_at=excluded.fetched_at,
+                is_active=1
+        """, (rec["pmid"], rec.get("title"), rec.get("journal"), rec.get("year"), authors_json, grants_json, abstract, now))
     except sqlite3.OperationalError:
-        # Fall back to version without abstract column
         cur.execute("""
             INSERT INTO pubs(pmid, title, journal, year, authors_json, grants_json)
             VALUES(?, ?, ?, ?, ?, ?)
@@ -181,20 +187,114 @@ def upsert_pub_and_link(cxn: sqlite3.Connection, rec: dict, project_id: Optional
                 grants_json=excluded.grants_json
         """, (rec["pmid"], rec.get("title"), rec.get("journal"), rec.get("year"), authors_json, grants_json))
 
-    # fetch pub id
     cur.execute("SELECT id FROM pubs WHERE pmid = ? LIMIT 1", (rec["pmid"],))
     pub_id = int(cur.fetchone()[0])
 
-    # link to project (only if project_id is provided)
     if project_id is not None:
         cur.execute("""
             INSERT OR IGNORE INTO project_pub_relation(project_id, pub_id)
             VALUES(?, ?)
         """, (project_id, pub_id))
 
-    # Process all authors from this publication
     process_authors_from_publication(cxn, pub_id, authors_json)
     
     return pub_id
+
+# ---------- Temporal Metadata ----------
+
+def get_current_timestamp() -> str:
+    """Return current timestamp in ISO format for fetched_at."""
+    return datetime.now().isoformat()
+
+
+def compute_is_active(fetched_at: str, years: int = ACTIVE_YEARS) -> int:
+    """Compute is_active based on fetched_at timestamp."""
+    if not fetched_at:
+        return 1
+    try:
+        fetch_dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        cutoff = datetime.now() - timedelta(days=years * 365)
+        return 1 if fetch_dt >= cutoff else 0
+    except (ValueError, TypeError):
+        return 1
+
+
+def refresh_is_active(cxn: sqlite3.Connection, years: int = ACTIVE_YEARS) -> Dict[str, int]:
+    """Update is_active flag for all tables based on fetched_at timestamp."""
+    cur = cxn.cursor()
+    cutoff = (datetime.now() - timedelta(days=years * 365)).isoformat()
+    results = {}
+
+    for table in ["people", "pubs", "grants_core", "grants_opportunity"]:
+        try:
+            cur.execute(f"UPDATE {table} SET is_active = 0 WHERE fetched_at < ?", (cutoff,))
+            cur.execute(f"UPDATE {table} SET is_active = 1 WHERE fetched_at >= ?", (cutoff,))
+            results[table] = cur.rowcount
+        except sqlite3.OperationalError:
+            results[table] = -1
+    cxn.commit()
+    return results
+
+
+# ---------- Validation ----------
+
+def validate_author_in_publication(
+    author_name: str,
+    pub_authors: List[Dict[str, str]],
+    threshold: float = 0.8
+) -> Tuple[bool, Optional[Dict]]:
+    """Validate that author name appears in publication authors.
+    
+    Returns:
+        (is_valid, matched_author_dict or None)
+    """
+    if not author_name or not pub_authors:
+        return False, None
+
+    author_lower = author_name.lower().strip()
+    author_parts = set(author_lower.split())
+
+    for author in pub_authors:
+        if not isinstance(author, dict):
+            continue
+        full = f"{author.get('fore', '')} {author.get('last', '')}".lower().strip()
+        full_parts = set(full.split())
+
+        if author_lower == full:
+            return True, author
+        if author_parts & full_parts:
+            overlap = len(author_parts & full_parts) / max(len(author_parts), 1)
+            if overlap >= threshold:
+                return True, author
+        last_match = author.get("last", "").lower() == author_lower.split()[-1] if author_lower else False
+        if last_match:
+            return True, author
+
+    return False, None
+
+
+def check_duplicate_pmid(cxn: sqlite3.Connection, pmid: str) -> Optional[int]:
+    """Check if PMID already exists in database."""
+    cur = cxn.cursor()
+    cur.execute("SELECT id FROM pubs WHERE pmid = ? LIMIT 1", (pmid,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def check_duplicate_grant(cxn: sqlite3.Connection, core_project_num: str) -> Optional[int]:
+    """Check if grant core_project_num already exists."""
+    cur = cxn.cursor()
+    cur.execute("SELECT id FROM grants_core WHERE core_project_num = ? LIMIT 1", (core_project_num,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def check_duplicate_opportunity(cxn: sqlite3.Connection, grantsgov_id: str) -> Optional[int]:
+    """Check if grants.gov opportunity already exists."""
+    cur = cxn.cursor()
+    cur.execute("SELECT id FROM grants_opportunity WHERE grantsgov_id = ? LIMIT 1", (grantsgov_id,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
 
 # ---------- NIH Fetched Data ----------

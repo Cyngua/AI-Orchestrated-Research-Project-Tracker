@@ -140,6 +140,30 @@ def run_synthetic(db_path: str, num_per_pi: int = 3, pi_ids: list = None) -> boo
     return False
 
 
+def run_refresh_is_active(db_path: str, years: int = 3) -> bool:
+    """Refresh is_active flags based on fetched_at timestamp (3-year rule)."""
+    import sqlite3
+    try:
+        from etl.pubmed_helper import refresh_is_active
+    except ImportError:
+        from pubmed_helper import refresh_is_active
+
+    print(f"\n=== Refresh is_active ({years}-year rule) ===")
+    try:
+        conn = sqlite3.connect(db_path)
+        results = refresh_is_active(conn, years=years)
+        conn.close()
+        for table, count in results.items():
+            if count >= 0:
+                print(f" {table}: updated")
+            else:
+                print(f" {table}: skipped (column missing)")
+        return True
+    except Exception as e:
+        print(f" Error: {e}")
+        return False
+
+
 def parse_args():
     ap = argparse.ArgumentParser(
         description="Unified data fetch pipeline for PubMed, NIH, Grants.gov, and project generation.",
@@ -166,6 +190,12 @@ def parse_args():
                     help="Number of synthetic projects per PI")
     ap.add_argument("--skip-auto-projects", action="store_true",
                     help="Skip auto pub→project conversion after pubmed fetch")
+
+    # Maintenance
+    ap.add_argument("--refresh-is-active", action="store_true",
+                    help="Update is_active flags based on fetched_at (3-year rule)")
+    ap.add_argument("--active-years", type=int, default=3,
+                    help="Years threshold for is_active (default: 3)")
 
     # Common
     ap.add_argument("--db", default="arcc.db", help="Database path")
@@ -208,13 +238,15 @@ def main():
         run_nih_flag = fetch_nih_enabled()
         run_grantsgov_flag = fetch_grantsgov_enabled()
 
-    # Check if any source or project generation is requested
+    # Check if any action is requested
     any_fetch = run_pubmed_flag or run_nih_flag or run_grantsgov_flag
     any_project = args.projects_from_pubs or args.synthetic
-    if not any_fetch and not any_project:
+    any_maintenance = args.refresh_is_active
+    if not any_fetch and not any_project and not any_maintenance:
         print(" Specify at least one action:")
-        print("   Data fetch: --pubmed, --nih, --grantsgov, --sources, --all")
-        print("   Projects:   --projects-from-pubs, --synthetic")
+        print("   Data fetch:   --pubmed, --nih, --grantsgov, --sources, --all")
+        print("   Projects:     --projects-from-pubs, --synthetic")
+        print("   Maintenance:  --refresh-is-active")
         sys.exit(1)
 
     db_path = args.db
@@ -268,6 +300,10 @@ def main():
 
     if args.synthetic:
         results["synthetic"] = run_synthetic(db_path, num_per_pi=args.num_per_pi)
+
+    # --- Maintenance ---
+    if args.refresh_is_active:
+        results["refresh_is_active"] = run_refresh_is_active(db_path, years=args.active_years)
 
     print("\n=== Pipeline done ===")
     for name, ok in results.items():

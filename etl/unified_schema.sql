@@ -18,9 +18,12 @@ CREATE TABLE IF NOT EXISTS people (
   affiliation  TEXT,
   email        TEXT,
   orcid        TEXT,
-  role         TEXT
+  role         TEXT,
+  fetched_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+  is_active    INTEGER DEFAULT 1 CHECK (is_active IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS idx_people_last_first ON people(last_name, first_name);
+CREATE INDEX IF NOT EXISTS idx_people_is_active ON people(is_active);
 
 -- =============================================================================
 -- Projects
@@ -89,8 +92,12 @@ CREATE TABLE IF NOT EXISTS pubs (
   journal      TEXT,
   year         INTEGER,
   authors_json TEXT,
-  grants_json  TEXT
+  grants_json  TEXT,
+  fetched_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+  is_active    INTEGER DEFAULT 1 CHECK (is_active IN (0,1))
 );
+CREATE INDEX IF NOT EXISTS idx_pubs_fetched_at ON pubs(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_pubs_is_active ON pubs(is_active);
 
 -- Project-Publication (many to many)
 CREATE TABLE IF NOT EXISTS project_pub_relation (
@@ -132,8 +139,12 @@ CREATE TABLE IF NOT EXISTS grants_core (
   mechanism        TEXT,                   -- R01, R21, K23, etc.
   deadline         DATE,                   -- only used for NOFOs; NULL for funded awards
   fit_score        REAL,
-  notes            TEXT
+  notes            TEXT,
+  fetched_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  is_active        INTEGER DEFAULT 1 CHECK (is_active IN (0,1))
 );
+CREATE INDEX IF NOT EXISTS idx_grants_core_fetched_at ON grants_core(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_grants_core_is_active ON grants_core(is_active);
 
 CREATE TABLE IF NOT EXISTS grants_fy (
   id           INTEGER PRIMARY KEY,
@@ -192,8 +203,12 @@ CREATE TABLE IF NOT EXISTS grants_opportunity (
   modified_comments      TEXT,
 
   created_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  fetched_at             DATETIME DEFAULT CURRENT_TIMESTAMP,
+  is_active              INTEGER DEFAULT 1 CHECK (is_active IN (0,1))
 );
+CREATE INDEX IF NOT EXISTS idx_grants_opportunity_fetched_at ON grants_opportunity(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_grants_opportunity_is_active ON grants_opportunity(is_active);
 
 DROP TRIGGER IF EXISTS trg_grants_opportunity_updated_at;
 CREATE TRIGGER trg_grants_opportunity_updated_at
