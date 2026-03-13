@@ -94,6 +94,30 @@ python etl/pipeline.py --refresh-is-active --active-years 5
 - **Duplicates**: UPSERT patterns prevent duplicate records (based on PMID, grant number, etc.)
 - **Author matching**: PubMed publications are validated to ensure the faculty member appears in the author list
 
+### Collaborations Table
+
+Co-authors from each publication (`authors_json`) are stored in `collaborations`:
+- `person_id`: PI in `people` table
+- `pub_id`: publication in `pubs` table
+- `last_name`, `first_name`, `affiliation`: collaborator info from the publication
+
+New PubMed loads populate this table automatically. To backfill from existing data:
+```python
+from etl.pubmed_helper import connect_db, backfill_collaborations
+conn = connect_db("arcc.db")
+n = backfill_collaborations(conn)
+print(f"Inserted {n} collaboration rows")
+conn.close()
+```
+
+### Migrations (Existing Databases)
+
+Run as needed for an existing `arcc.db`:
+```bash
+sqlite3 arcc.db < etl/migrations/002_add_temporal_metadata.sql   # fetched_at, is_active
+sqlite3 arcc.db < etl/migrations/003_collaborations_table.sql    # collaborations table
+```
+
 ---
 
 ## Grants.gov Data

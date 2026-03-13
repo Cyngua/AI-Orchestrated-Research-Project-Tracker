@@ -200,6 +200,93 @@ def upsert_pub_and_link(cxn: sqlite3.Connection, rec: dict, project_id: Optional
     
     return pub_id
 
+
+def _author_matches_pi(author: Dict[str, Any], pi_full_name: str) -> bool:
+    """Return True if this author is the PI (by name match)."""
+    if not pi_full_name or not isinstance(author, dict):
+        return False
+    fore = (author.get("fore") or "").strip()
+    last = (author.get("last") or "").strip()
+    author_full = f"{fore} {last}".strip().lower()
+    pi_lower = pi_full_name.strip().lower()
+    if author_full == pi_lower:
+        return True
+    pi_parts = set(pi_lower.split())
+    author_parts = set(author_full.split())
+    return bool(pi_parts & author_parts and (last.lower() in pi_lower or pi_lower.endswith(last.lower())))
+
+
+def upsert_collaborations_for_pub(
+    cxn: sqlite3.Connection,
+    person_id: int,
+    pub_id: int,
+    authors: List[Dict[str, Any]],
+    pi_full_name: str,
+) -> int:
+    """Insert collaborator rows from publication authors_json (exclude the PI).
+    
+    Returns:
+        Number of collaboration rows inserted/updated.
+    """
+    if not authors:
+        return 0
+    cur = cxn.cursor()
+    count = 0
+    for author in authors:
+        if not isinstance(author, dict):
+            continue
+        if _author_matches_pi(author, pi_full_name):
+            continue
+        last_name = (author.get("last") or "").strip()
+        first_name = (author.get("fore") or "").strip()
+        affiliation = (author.get("affiliation") or "").strip() or None
+        if not last_name and not first_name:
+            continue
+        try:
+            cur.execute("""
+                INSERT INTO collaborations (person_id, pub_id, last_name, first_name, affiliation)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(person_id, pub_id, last_name, first_name) DO UPDATE SET
+                    affiliation = excluded.affiliation
+            """, (person_id, pub_id, last_name or "", first_name or "", affiliation))
+            count += 1
+        except sqlite3.OperationalError:
+            # Table or columns may not exist yet
+            break
+    return count
+
+
+def backfill_collaborations(cxn: sqlite3.Connection) -> int:
+    """Populate collaborations from existing pubs.authors_json and author_pub_relation.
+    Treats each author linked to a pub as the 'PI' and adds other authors from that pub as collaborators.
+    Returns total number of collaboration rows inserted.
+    """
+    cur = cxn.cursor()
+    cur.execute("""
+        SELECT apr.person_id, apr.pub_id, p.first_name, p.last_name, p.full_name
+        FROM author_pub_relation apr
+        JOIN people p ON p.id = apr.person_id
+        JOIN pubs pb ON pb.id = apr.pub_id
+        WHERE pb.authors_json IS NOT NULL AND pb.authors_json != '' AND pb.authors_json != '[]'
+    """)
+    rows = cur.fetchall()
+    total = 0
+    for person_id, pub_id, first_name, last_name, full_name in rows:
+        cur.execute("SELECT authors_json FROM pubs WHERE id = ?", (pub_id,))
+        row = cur.fetchone()
+        if not row:
+            continue
+        try:
+            authors = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        except (json.JSONDecodeError, TypeError):
+            continue
+        pi_name = full_name or f"{(first_name or '').strip()} {(last_name or '').strip()}".strip()
+        n = upsert_collaborations_for_pub(cxn, person_id, pub_id, authors, pi_name)
+        total += n
+    cxn.commit()
+    return total
+
+
 # ---------- Temporal Metadata ----------
 
 def get_current_timestamp() -> str:

@@ -27,7 +27,8 @@ from tqdm import tqdm
 
 from pubmed_helper import (
     connect_db, upsert_person, upsert_pub_and_link,
-    validate_author_in_publication, check_duplicate_pmid
+    validate_author_in_publication, check_duplicate_pmid,
+    upsert_collaborations_for_pub,
 )
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
@@ -302,7 +303,12 @@ def load_data(payload: Dict[str, Any], db_path: str = "arcc.db", validate: bool 
                     else:
                         stats["new"] += 1
 
-                    upsert_pub_and_link(conn, rec, project_id=None)
+                    pub_id = upsert_pub_and_link(conn, rec, project_id=None)
+                    upsert_collaborations_for_pub(
+                        conn, person_id, pub_id,
+                        rec.get("authors", []),
+                        full_name,
+                    )
                 conn.commit()
             except Exception as e:
                 conn.rollback()
