@@ -11,6 +11,10 @@ openai>=1.0.0
 # Environment variable management
 python-dotenv>=1.0.0
 
+# Network visualization (Collaborative Network page)
+pyvis>=0.3.2
+networkx>=3.0
+
 # Optional: For ETL scripts (if needed)
 requests>=2.31.0
 beautifulsoup4>=4.12.0

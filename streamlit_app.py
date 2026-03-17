@@ -1,4 +1,8 @@
-# streamlit run streamlit_app.py
+'''
+To run the app:
+$ streamlit run streamlit_app.py
+'''
+
 import os
 import sys
 import json
@@ -427,6 +431,159 @@ def get_grants_stats_cached(grants_db_mtime: float):
     
     return {"total": total, "by_status": by_status, "by_agency": by_agency}
 
+
+@st.cache_data(show_spinner=False)
+def get_collaboration_network_cached(
+    db_mtime: float,
+    person_id: int | None = None,
+    affiliation_contains: str | None = None,
+    paper_keyword: str | None = None,
+):
+    """Build nodes and edges for collaboration network from collaborations + pubs.
+    Returns dict with nodes (id, label, title=tooltip with paper names) and edges (from, to, value, title).
+    Returns None if collaborations table does not exist or no data.
+    """
+    if not _db_exists():
+        return None
+    conn = get_conn(DB_PATH)
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='collaborations'")
+        if cur.fetchone() is None:
+            return None
+    finally:
+        pass  # keep conn open for next query
+
+    base_q = """
+        SELECT c.person_id, c.pub_id, c.last_name, c.first_name,
+               COALESCE(p.full_name, p.first_name || ' ' || p.last_name) AS pi_name,
+               pb.pmid AS pub_pmid,
+               c.affiliation AS collab_affiliation,
+               pb.title AS pub_title,
+               pb.abstract AS pub_abstract,
+               pb.topic AS pub_topic
+        FROM collaborations c
+        JOIN people p ON p.id = c.person_id
+        JOIN pubs pb ON pb.id = c.pub_id
+        WHERE pb.pmid IS NOT NULL AND pb.pmid != ''
+    """
+    params = []
+    if person_id is not None:
+        base_q += " AND c.person_id = ?"
+        params.append(int(person_id))
+    if affiliation_contains:
+        base_q += " AND LOWER(COALESCE(c.affiliation,'')) LIKE ?"
+        params.append(f"%{affiliation_contains.lower().strip()}%")
+    if paper_keyword:
+        base_q += " AND (LOWER(COALESCE(pb.title,'')) LIKE ? OR LOWER(COALESCE(pb.abstract,'')) LIKE ? OR LOWER(COALESCE(pb.topic,'')) LIKE ?)"
+        kw = f"%{paper_keyword.lower().strip()}%"
+        params.extend([kw, kw, kw])
+    base_q += " ORDER BY c.person_id, c.last_name, c.first_name, c.pub_id"
+
+    try:
+        rows = pd.read_sql_query(base_q, conn, params=params or None)
+    except Exception:
+        return None
+    if rows.empty:
+        return {"nodes": [], "edges": []}
+    # Aggregate: (person_id, last_name, first_name) -> weight, list of titles
+    def collab_key(r):
+        return (r["person_id"], (r["last_name"] or "").strip(), (r["first_name"] or "").strip())
+    from collections import defaultdict
+    edge_data = defaultdict(lambda: {"weight": 0, "titles": []})
+    for _, r in rows.iterrows():
+        k = collab_key(r)
+        edge_data[k]["weight"] += 1
+        pmid = (r["pub_pmid"] or "").strip()
+        if pmid and pmid not in edge_data[k]["titles"]:
+            edge_data[k]["titles"].append(pmid)
+    # Node sets and paper lists per node
+    pi_papers = defaultdict(list)   # person_id -> list of titles (all their collab papers)
+    collab_papers = defaultdict(list) # (last, first) -> list of titles
+    for (pid, last, first), v in edge_data.items():
+        for t in v["titles"]:
+            if t not in pi_papers[pid]:
+                pi_papers[pid].append(t)
+            ck = (last, first)
+            if t not in collab_papers[ck]:
+                collab_papers[ck].append(t)
+    # PI labels
+    pi_labels = {}
+    for pid in pi_papers:
+        cur.execute(
+            "SELECT COALESCE(full_name, first_name || ' ' || last_name) AS name FROM people WHERE id = ?",
+            (int(pid),)
+        )
+        row = cur.fetchone()
+        pi_labels[pid] = (row[0] if row and row[0] else f"PI_{pid}").strip() or f"PI_{pid}"
+    # Build nodes
+    nodes = []
+    seen_pi = set()
+    seen_collab = set()
+    for (pid, last, first), v in edge_data.items():
+        if pid not in seen_pi:
+            seen_pi.add(pid)
+            # Tooltip: PMID list, one per line
+            title_lines = "\n".join(str(t) for t in pi_papers[pid][:50])
+            if len(pi_papers[pid]) > 50:
+                title_lines += "\n..."
+            nodes.append({
+                "id": f"pi_{pid}",
+                "label": pi_labels.get(pid, f"PI_{pid}"),
+                "title": f"PMIDs ({len(pi_papers[pid])}):\n{title_lines}",
+                "type": "pi",
+            })
+        cid = _collab_id(last, first)
+        if cid not in seen_collab:
+            seen_collab.add(cid)
+            collab_label = f"{(first or '').strip()} {(last or '').strip()}".strip() or cid
+            titles = collab_papers[(last, first)]
+            title_lines = "\n".join(str(t) for t in titles[:50])
+            if len(titles) > 50:
+                title_lines += "\n..."
+            nodes.append({
+                "id": cid,
+                "label": collab_label,
+                "title": f"PMIDs ({len(titles)}):\n{title_lines}",
+                "type": "collaborator",
+            })
+    # Build edges
+    edges = []
+    for (pid, last, first), v in edge_data.items():
+        cid = _collab_id(last, first)
+        title_lines = "\n".join(str(t) for t in v["titles"][:20])
+        if len(v["titles"]) > 20:
+            title_lines += "\n..."
+        edges.append({
+            "from": f"pi_{pid}",
+            "to": cid,
+            "value": v["weight"],
+            "title": f"PMIDs ({v['weight']}):\n{title_lines}",
+        })
+    return {"nodes": nodes, "edges": edges}
+
+
+def _escape_html(s: str) -> str:
+    if not s:
+        return ""
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _collab_id(last_name: str, first_name: str) -> str:
+    """Stable id for collaborator node; safe for HTML/JS."""
+    import re
+    last = (last_name or "").strip().replace(" ", "_")
+    first = (first_name or "").strip().replace(" ", "_")
+    s = f"{last}_{first}"
+    s = re.sub(r"[^\w\-_]", "", s)
+    return f"c_{s}" if s else "c_unknown"
+
+
 # ---------- Authentication ----------
 def check_authentication():
     """Check if user is authenticated. Returns (is_authenticated, user_email)."""
@@ -503,7 +660,7 @@ with st.sidebar:
         selected_name = None
         st.warning("No faculty found. Using demo data.")
 
-    page = st.radio("Navigate", ["Main Page", "All Grants Opportunities", "PI Grant Matching", "AI Services"], index=0)
+    page = st.radio("Navigate", ["Main Page", "All Grants Opportunities", "PI Grant Matching", "Collaborative Network", "AI Services"], index=0)
 
 st.title("Research Grants Tracker")
 
@@ -937,6 +1094,114 @@ elif page == "PI Grant Matching":
         except ImportError as e:
             st.error(f"Error importing matching utilities: {e}")
             st.info("Please ensure pi_matching_utils.py is in the app directory.")
+
+elif page == "Collaborative Network":
+    st.subheader("Collaborative Network")
+
+    # Resolve selected PI -> person_id for filtering the network
+    selected_person_id = None
+    if selected_name and 'faculty_df' in locals() and not faculty_df.empty:
+        try:
+            row = faculty_df.loc[faculty_df["name"] == selected_name]
+            if not row.empty:
+                selected_person_id = int(row["id"].iloc[0])
+        except Exception:
+            selected_person_id = None
+
+    with st.expander("Filters", expanded=True):
+        col1, col2 = st.columns(2)
+        with col1:
+            affiliation_contains = st.text_input(
+                "Collaborator affiliation contains",
+                placeholder="e.g., Yale, USC, Hospital...",
+                help="Filters collaborator nodes/edges by substring match on collaborator affiliation.",
+            )
+        with col2:
+            paper_keyword = st.text_input(
+                "Paper keyword contains",
+                placeholder="Search in title/abstract/topic",
+                help="Filters edges to papers whose title/abstract/topic contains this keyword.",
+            )
+
+    graph_data = get_collaboration_network_cached(
+        db_mtime,
+        person_id=selected_person_id,
+        affiliation_contains=affiliation_contains or None,
+        paper_keyword=paper_keyword or None,
+    )
+    if graph_data is None:
+        st.info(
+            "Collaboration data is not available. Run the migrations to create the `collaborations` table, "
+            "then fetch PubMed data (or run a backfill) to populate it."
+        )
+        st.code("sqlite3 arcc.db < etl/migrations/003_collaborations_table.sql", language="bash")
+    elif not graph_data["nodes"]:
+        st.info("No collaboration data yet. Fetch PubMed publications and ensure the pipeline populates the collaborations table.")
+    else:
+        try:
+            from pyvis.network import Network
+            net = Network(
+                height="600px",
+                width="100%",
+                bgcolor="#ffffff",
+                font_color="#333333",
+                # These menus rely on TomSelect assets that often fail to load
+                # inside Streamlit's iframe environment (404 / strict MIME errors),
+                # which can prevent the graph from rendering at all.
+                select_menu=False,
+                filter_menu=False,
+            )
+            net.set_options("""
+            var options = {
+              "nodes": {
+                "font": { "size": 14 },
+                "borderWidth": 1,
+                "shadow": true
+              },
+              "edges": {
+                "smooth": { "type": "continuous" },
+                "width": 0.5
+              },
+              "physics": {
+                "enabled": true,
+                "barnesHut": {
+                  "gravitationalConstant": -1200,
+                  "centralGravity": 0.2,
+                  "springLength": 220,
+                  "springConstant": 0.03,
+                  "avoidOverlap": 0.5
+                },
+                "minVelocity": 0.75,
+                "stabilization": { "enabled": true, "iterations": 200 }
+              },
+              "interaction": {
+                "hover": true,
+                "tooltipDelay": 100,
+                "dragView": true,
+                "zoomView": false,
+                "navigationButtons": true
+              }
+            }
+            """)
+            for n in graph_data["nodes"]:
+                net.add_node(
+                    n["id"],
+                    label=n["label"],
+                    title=n["title"],
+                    color="#97C2FC" if n.get("type") == "pi" else "#FAA",
+                )
+            for e in graph_data["edges"]:
+                net.add_edge(e["from"], e["to"], value=e["value"], title=e.get("title") or "")
+            html = net.generate_html()
+            # Embed in iframe so we control size
+            st.components.v1.html(html, height=620, scrolling=False)
+            st.caption(
+                f"Nodes: {len(graph_data['nodes'])} | Edges: {len(graph_data['edges'])}. "
+                "Pan with mouse drag. Use the on-graph buttons to zoom."
+            )
+        except ImportError:
+            st.error("PyVis is required for the collaboration network. Install with: pip install pyvis")
+            st.code("pip install pyvis networkx", language="bash")
 
 elif page == "AI Services":
     st.subheader("AI-Powered Project Analysis & Reports")
